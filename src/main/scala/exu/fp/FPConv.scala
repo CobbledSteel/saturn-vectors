@@ -10,19 +10,35 @@ import saturn.common._
 import saturn.insns._
 import hardfloat._
 
-case object FPConvFactory extends FunctionalUnitFactory {
+case class FPConvFactory(noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  // FCVT_SGL: element-width preserving int<->fp conversion.  SEW=2 = FP32,
+  // SEW=3 = FP64.  Drop SEW=2 when noFP32, SEW=3 when noFP64.
+  // FCVT_NRW (narrowing): SEW is the OUTPUT FP width.  SEW=1 → output FP16
+  // (from FP32 source), SEW=2 → output FP32 (from FP64).  Drop SEW=1 when
+  // noFP32 (FP32 source missing), SEW=2 when noFP64 OR noFP32 (output FP32
+  // missing).
+  // FCVT_WID (widening): SEW is the INPUT width.  SEW=0 → int8→FP16,
+  // SEW=1 → {int16,FP16}→FP32, SEW=2 → {int32,FP32}→FP64.  Drop SEW=1 when
+  // noFP32 (output FP32), SEW=2 when noFP64 (output FP64) OR when noFP32
+  // (the FP32→FP64 path needs an FP32 reader).
+  def sglSews = (if (noFP64) Seq(1, 2) else Seq(1, 2, 3))
+    .filter(s => !(noFP32 && s == 2))
+  def nrwSews = (if (noFP64) Seq(1) else Seq(1, 2))
+    .filter(s => !(noFP32 && (s == 1 || s == 2)))
+  def widSews = (if (noFP64) Seq(0, 1) else Seq(0, 1, 2))
+    .filter(s => !(noFP32 && (s == 1 || s == 2)))
   def insns = Seq(
-    FCVT_SGL.restrictSEW(1,2,3),
-    FCVT_NRW.restrictSEW(1,2),
-    FCVT_WID.restrictSEW(0,1,2)
+    FCVT_SGL.restrictSEW(sglSews:_*),
+    FCVT_NRW.restrictSEW(nrwSews:_*),
+    FCVT_WID.restrictSEW(widSews:_*)
   ).flatten.map(_.pipelined(3))
-  def generate(implicit p: Parameters) = new FPConvPipe()(p)
+  def generate(implicit p: Parameters) = new FPConvPipe(noFP64, noFP32)(p)
 }
 
 // Fixed depth 3
 // s0 - convert to raw/recoded
 // s1/s2 - perform conversion
-class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUParameters {
+class FPConvBlock(noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends CoreModule()(p) with HasFPUParameters {
   val io = IO(new Bundle {
     val valid = Input(Bool())
     val in = Input(UInt(64.W))
@@ -64,24 +80,38 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val in32 = io.in.asTypeOf(Vec(2, UInt(32.W)))
   val in16 = io.in.asTypeOf(Vec(4, UInt(16.W)))
 
-  val raw64 = VecInit(Seq(f2raw(FType.D, io.in)))
-  val raw32 = VecInit(in32.map(u => f2raw(FType.S, u)))
+  // FP32 raw conversions only synthesised when noFP32=false.  Use Seq
+  // (not Vec) so the noFP32 case can produce an empty collection that
+  // every reader gates on `if (!noFP32) { ... raw32(i) ... }`.
+  val raw32: Seq[hardfloat.RawFloat] = if (noFP32) Nil else in32.map(u => f2raw(FType.S, u))
   val raw16 = VecInit(in16.map(u => f2raw(FType.H, u)))
 
-  val raw32as64 = VecInit(raw32.map(r => raw2raw(FType.D, r)))
-  val raw16as32 = VecInit(raw16.map(r => raw2raw(FType.S, r)))
-  val raw16as64 = VecInit(raw16.map(r => raw2raw(FType.D, r)))
+  // FP16→FP32 widen needs both FP16 source and FP32 sink — drop when noFP32.
+  val raw16as32: Seq[hardfloat.RawFloat] = if (noFP32) Nil else raw16.map(r => raw2raw(FType.S, r))
 
-  val d2i = Seq(Module(new RecFNToINDynamic(FType.D.exp, FType.D.sig, Seq(16, 32, 64))))
-  val s2i = Seq(Module(new RecFNToINDynamic(FType.S.exp, FType.S.sig, Seq(16, 32))))
+  // FP64 raw conversions only synthesised when noFP64=false
+  val raw64 = if (noFP64) Nil else Seq(f2raw(FType.D, io.in))
+  // raw32as64 = FP32 source recoded to FP64; needs both FP32 source and FP64 sink
+  val raw32as64 = if (noFP64 || noFP32) Nil else raw32.map(r => raw2raw(FType.D, r)).toSeq
+  val raw16as64 = if (noFP64) Nil else raw16.map(r => raw2raw(FType.D, r)).toSeq
+
+  val d2i = if (noFP64) Nil else Seq(Module(new RecFNToINDynamic(FType.D.exp, FType.D.sig, Seq(16, 32, 64))))
+  val s2i = if (noFP32) Nil else Seq(Module(new RecFNToINDynamic(FType.S.exp, FType.S.sig, Seq(16, 32))))
   val h2i = Seq.fill(2)(Module(new RecFNToINDynamic(FType.H.exp, FType.H.sig, Seq(16))))
 
-  d2i(0).io.in := RegEnable(raw2rec(FType.D,
-    Mux(io.in_eew === 3.U, raw64(0), Mux(io.in_eew === 2.U, raw32as64(0), raw16as64(0)))
-  ), io.valid)
-  s2i(0).io.in := RegEnable(raw2rec(FType.S,
-    Mux(io.in_eew === 2.U, raw32(1), raw16as32(2))
-  ), io.valid)
+  if (!noFP64) {
+    // With noFP32 the SEW=2 input path is unreachable (filtered from
+    // insns); feed the d2i ports from FP64/FP16 sources only.
+    val d2i_in_eew_2 = if (noFP32) raw16as64(0) else raw32as64(0)
+    d2i(0).io.in := RegEnable(raw2rec(FType.D,
+      Mux(io.in_eew === 3.U, raw64(0), Mux(io.in_eew === 2.U, d2i_in_eew_2, raw16as64(0)))
+    ), io.valid)
+  }
+  if (!noFP32) {
+    s2i(0).io.in := RegEnable(raw2rec(FType.S,
+      Mux(io.in_eew === 2.U, raw32(1), raw16as32(2))
+    ), io.valid)
+  }
   h2i(0).io.in := RegEnable(raw2rec(FType.H, raw16(1)), io.valid)
   h2i(1).io.in := RegEnable(raw2rec(FType.H, raw16(3)), io.valid)
 
@@ -96,8 +126,12 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val s1_narrow = RegEnable(io.narrow, io.valid)
   val s1_valid = RegNext(io.valid, false.B)
 
-  d2i(0).io.outW := (s1_out_eew === 3.U) ## (s1_out_eew === 2.U) ## (s1_out_eew === 1.U)
-  s2i(0).io.outW := (s1_out_eew === 2.U) ## (s1_out_eew === 1.U)
+  if (!noFP64) {
+    d2i(0).io.outW := (s1_out_eew === 3.U) ## (s1_out_eew === 2.U) ## (s1_out_eew === 1.U)
+  }
+  if (!noFP32) {
+    s2i(0).io.outW := (s1_out_eew === 2.U) ## (s1_out_eew === 1.U)
+  }
   h2i(0).io.outW := 1.U(1.W)
   h2i(1).io.outW := 1.U(1.W)
 
@@ -106,8 +140,8 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
     f2i.io.roundingMode := Mux(s1_truncating, 1.U, s1_frm)
   }
 
-  val i2d = Seq(Module(new hardfloat.INToRecFN(64, FType.D.exp, FType.D.sig)))
-  val i2s = Seq(
+  val i2d = if (noFP64) Nil else Seq(Module(new hardfloat.INToRecFN(64, FType.D.exp, FType.D.sig)))
+  val i2s = if (noFP32) Nil else Seq(
     Module(new hardfloat.INToRecFN(64, FType.S.exp, FType.S.sig)),
     Module(new hardfloat.INToRecFN(32, FType.S.exp, FType.S.sig))
   )
@@ -120,10 +154,14 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
 
   def sext(w: Int, in: UInt) = Fill(w - in.getWidth, io.signed && in(in.getWidth-1)) ## in
 
-  i2d(0).io.in := RegEnable(Mux(io.widen, sext(64, in32(0)), in64(0)), io.valid)
+  if (!noFP64) {
+    i2d(0).io.in := RegEnable(Mux(io.widen, sext(64, in32(0)), in64(0)), io.valid)
+  }
 
-  i2s(0).io.in := RegEnable(Mux(io.widen, sext(64, in16(0)), Mux(io.narrow, in64(0), sext(64, in32(0)))), io.valid)
-  i2s(1).io.in := RegEnable(Mux(io.widen, sext(32, in16(2)), in32(1)), io.valid)
+  if (!noFP32) {
+    i2s(0).io.in := RegEnable(Mux(io.widen, sext(64, in16(0)), Mux(io.narrow, in64(0), sext(64, in32(0)))), io.valid)
+    i2s(1).io.in := RegEnable(Mux(io.widen, sext(32, in16(2)), in32(1)), io.valid)
+  }
 
   i2h(0).io.in := RegEnable(Mux(io.narrow, in32(0), sext(32, in16(0))), io.valid)
   i2h(1).io.in := RegEnable(in16(1), io.valid)
@@ -136,17 +174,24 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
     i2f.io.detectTininess := hardfloat.consts.tininess_afterRounding
   }
 
-  val h2s = Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.H.exp, FType.H.sig, FType.S.exp, FType.S.sig)))
-  val s2d = Seq.fill(1)(Module(new hardfloat.RecFNToRecFN(FType.S.exp, FType.S.sig, FType.D.exp, FType.D.sig)))
-  val s2h = Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.S.exp, FType.S.sig, FType.H.exp, FType.H.sig)))
-  val d2s = Seq.fill(1)(Module(new hardfloat.RecFNToRecFN(FType.D.exp, FType.D.sig, FType.S.exp, FType.S.sig)))
+  // FP16↔FP32 conversion modules vanish when noFP32; FP32↔FP64 vanish
+  // when either noFP32 or noFP64.  Only the FP16-only paths (and FP64
+  // direct when noFP32=false) remain.
+  val h2s = if (noFP32) Nil else Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.H.exp, FType.H.sig, FType.S.exp, FType.S.sig)))
+  val s2d = if (noFP64 || noFP32) Nil else Seq.fill(1)(Module(new hardfloat.RecFNToRecFN(FType.S.exp, FType.S.sig, FType.D.exp, FType.D.sig)))
+  val s2h = if (noFP32) Nil else Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.S.exp, FType.S.sig, FType.H.exp, FType.H.sig)))
+  val d2s = if (noFP64 || noFP32) Nil else Seq.fill(1)(Module(new hardfloat.RecFNToRecFN(FType.D.exp, FType.D.sig, FType.S.exp, FType.S.sig)))
 
-  h2s(0).io.in := RegEnable(raw2rec(FType.H, raw16(0)), io.valid)
-  h2s(1).io.in := RegEnable(raw2rec(FType.H, raw16(2)), io.valid)
-  s2d(0).io.in := RegEnable(raw2rec(FType.S, raw32(0)), io.valid)
-  s2h(0).io.in := RegEnable(raw2rec(FType.S, raw32(0)), io.valid)
-  s2h(1).io.in := RegEnable(raw2rec(FType.S, raw32(1)), io.valid)
-  d2s(0).io.in := RegEnable(raw2rec(FType.D, raw64(0)), io.valid)
+  if (!noFP32) {
+    h2s(0).io.in := RegEnable(raw2rec(FType.H, raw16(0)), io.valid)
+    h2s(1).io.in := RegEnable(raw2rec(FType.H, raw16(2)), io.valid)
+    s2h(0).io.in := RegEnable(raw2rec(FType.S, raw32(0)), io.valid)
+    s2h(1).io.in := RegEnable(raw2rec(FType.S, raw32(1)), io.valid)
+  }
+  if (!noFP64 && !noFP32) {
+    s2d(0).io.in := RegEnable(raw2rec(FType.S, raw32(0)), io.valid)
+    d2s(0).io.in := RegEnable(raw2rec(FType.D, raw64(0)), io.valid)
+  }
 
   (h2s ++ s2d ++ s2h ++ d2s).foreach { f2f =>
     f2f.io.roundingMode := s1_frm
@@ -193,54 +238,102 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val s2_narrow = RegEnable(s1_narrow, s1_valid)
   val s2_out_eew = RegEnable(s1_out_eew, s1_valid)
 
+  // SEW branches we emit are gated by what's reachable: when noFP64,
+  // s2_out_eew === 3.U is filtered out at decode; when noFP32, the
+  // SEW=2 paths are also filtered.  The corresponding d2*/i2d/s2d/d2s/
+  // i2s/h2s/s2h/s2i helper Seqs are empty in those modes, so reading
+  // them would fail Scala elaboration — gate at the Scala-`if` level.
   when (s2_i2f) {
-    when (s2_out_eew === 3.U) {
-      out := VecInit(i2d_out).asUInt
-      exc := VecInit.fill(8)(i2d_exc(0))
+    if (!noFP64) {
+      when (s2_out_eew === 3.U) {
+        out := VecInit(i2d_out).asUInt
+        exc := VecInit.fill(8)(i2d_exc(0))
+      }
     }
-    when (s2_out_eew === 2.U) {
-      out := VecInit(i2s_out).asUInt
-      for (i <- 0 until 8) { exc(i) := i2s_exc(i/4) }
+    if (!noFP32) {
+      when (s2_out_eew === 2.U) {
+        out := VecInit(i2s_out).asUInt
+        for (i <- 0 until 8) { exc(i) := i2s_exc(i/4) }
+      }
     }
     when (s2_out_eew === 1.U) {
       out := VecInit(i2h_out).asUInt
       for (i <- 0 until 8) { exc(i) := i2h_exc(i/2) }
     }
   } .elsewhen (s2_f2i) {
-    when (s2_out_eew === 3.U) {
-      out := d2i_out(0)
-      exc := VecInit.fill(8)(d2i_exc(0))
-    }
-    when (s2_out_eew === 2.U) {
-      out := s2i_out(0)(31,0) ## d2i_out(0)(31,0)
-      exc := VecInit(Seq.fill(4)(d2i_exc(0)) ++ Seq.fill(4)(s2i_exc(0)))
-    }
-    when (s2_out_eew === 1.U) {
-      out := h2i_out(1)(15,0) ## s2i_out(0)(15,0) ## h2i_out(0)(15,0) ## d2i_out(0)(15,0)
-      exc := VecInit(Seq.fill(2)(d2i_exc(0)) ++ Seq.fill(2)(h2i_exc(0)) ++ Seq.fill(2)(s2i_exc(0)) ++ Seq.fill(2)(h2i_exc(1)))
+    if (!noFP64 && !noFP32) {
+      when (s2_out_eew === 3.U) {
+        out := d2i_out(0)
+        exc := VecInit.fill(8)(d2i_exc(0))
+      }
+      when (s2_out_eew === 2.U) {
+        out := s2i_out(0)(31,0) ## d2i_out(0)(31,0)
+        exc := VecInit(Seq.fill(4)(d2i_exc(0)) ++ Seq.fill(4)(s2i_exc(0)))
+      }
+      when (s2_out_eew === 1.U) {
+        out := h2i_out(1)(15,0) ## s2i_out(0)(15,0) ## h2i_out(0)(15,0) ## d2i_out(0)(15,0)
+        exc := VecInit(Seq.fill(2)(d2i_exc(0)) ++ Seq.fill(2)(h2i_exc(0)) ++ Seq.fill(2)(s2i_exc(0)) ++ Seq.fill(2)(h2i_exc(1)))
+      }
+    } else if (!noFP64 && noFP32) {
+      // FP64 present, FP32 dropped: SEW=2 (FP32 result) is filtered;
+      // the d2i unit still handles FP64→int16 in the SEW=1 path.
+      when (s2_out_eew === 3.U) {
+        out := d2i_out(0)
+        exc := VecInit.fill(8)(d2i_exc(0))
+      }
+      when (s2_out_eew === 1.U) {
+        out := h2i_out(1)(15,0) ## d2i_out(0)(31,16) ## h2i_out(0)(15,0) ## d2i_out(0)(15,0)
+        exc := VecInit(Seq.fill(2)(d2i_exc(0)) ++ Seq.fill(2)(h2i_exc(0)) ++ Seq.fill(2)(d2i_exc(0)) ++ Seq.fill(2)(h2i_exc(1)))
+      }
+    } else if (noFP64 && !noFP32) {
+      // FP32 present, FP64 dropped (original noFP64-only path).
+      when (s2_out_eew === 2.U) {
+        out := s2i_out(0)
+        exc := VecInit(Seq.fill(8)(s2i_exc(0)))
+      }
+      when (s2_out_eew === 1.U) {
+        out := h2i_out(1)(15,0) ## s2i_out(0)(31,16) ## h2i_out(0)(15,0) ## s2i_out(0)(15,0)
+        exc := VecInit(Seq.fill(2)(h2i_exc(1)) ++ Seq.fill(2)(s2i_exc(0)) ++ Seq.fill(2)(h2i_exc(0)) ++ Seq.fill(2)(s2i_exc(0)))
+      }
+    } else {
+      // Both FP64 and FP32 dropped: only SEW=1 (FP16→int16) remains.
+      // FP16→int16 uses both h2i lanes plus replicates them across the
+      // 64-bit result.  i2h provides 4 lanes of FP16→int16 output;
+      // h2i provides 2 lanes — replicate to fill.
+      when (s2_out_eew === 1.U) {
+        out := h2i_out(1)(15,0) ## h2i_out(0)(15,0) ## h2i_out(1)(15,0) ## h2i_out(0)(15,0)
+        exc := VecInit(Seq.fill(2)(h2i_exc(1)) ++ Seq.fill(2)(h2i_exc(0)) ++ Seq.fill(2)(h2i_exc(1)) ++ Seq.fill(2)(h2i_exc(0)))
+      }
     }
   } .otherwise {
-    when (s2_out_eew === 3.U) {
-      out := s2d_out(0)
-      exc := VecInit.fill(8)(s2d_exc(0))
+    // FP-to-FP conversions.  When noFP32, every f2f path here vanishes
+    // (FP32 is the only widening/narrowing endpoint Saturn currently
+    // implements for FP16/FP64 sources).
+    if (!noFP64 && !noFP32) {
+      when (s2_out_eew === 3.U) {
+        out := s2d_out(0)
+        exc := VecInit.fill(8)(s2d_exc(0))
+      }
+      when (s2_narrow && s2_out_eew === 2.U) {
+        out := d2s_out(0)
+        exc := VecInit.fill(8)(d2s_exc(0))
+      }
     }
-    when (s2_widen && s2_out_eew === 2.U) {
-      out := VecInit(h2s_out).asUInt
-      for (i <- 0 until 8) { exc(i) := h2s_exc(i/4) }
-    }
-    when (s2_narrow && s2_out_eew === 2.U) {
-      out := d2s_out(0)
-      exc := VecInit.fill(8)(d2s_exc(0))
-    }
-    when (s2_out_eew === 1.U) {
-      out := VecInit(s2h_out.map(o => 0.U(16.W) ## o)).asUInt
-      for (i <- 0 until 8) { exc(i) := s2h_exc(i/4) }
+    if (!noFP32) {
+      when (s2_widen && s2_out_eew === 2.U) {
+        out := VecInit(h2s_out).asUInt
+        for (i <- 0 until 8) { exc(i) := h2s_exc(i/4) }
+      }
+      when (s2_out_eew === 1.U) {
+        out := VecInit(s2h_out.map(o => 0.U(16.W) ## o)).asUInt
+        for (i <- 0 until 8) { exc(i) := s2h_exc(i/4) }
+      }
     }
   }
 }
 
-class FPConvPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) with HasFPUParameters {
-  val supported_insns = FPConvFactory.insns
+class FPConvPipe(noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) with HasFPUParameters {
+  val supported_insns = FPConvFactory(noFP64, noFP32).insns
 
   io.set_vxsat := false.B
   io.stall := false.B
@@ -262,7 +355,7 @@ class FPConvPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) w
   val expanded_rvs2_data = narrow2_expand(rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W))), rvs2_eew,
     hi, false.B).asUInt
 
-  val conv_blocks = Seq.fill(dLen/64) { Module(new FPConvBlock) }
+  val conv_blocks = Seq.fill(dLen/64) { Module(new FPConvBlock(noFP64, noFP32)) }
   conv_blocks.zipWithIndex.foreach { case (c,i) =>
     c.io.valid := io.pipe(0).valid
     c.io.in := Mux(ctrl_widen,

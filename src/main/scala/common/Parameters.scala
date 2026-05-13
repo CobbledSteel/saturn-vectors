@@ -149,21 +149,21 @@ object VXFunctionalUnitGroups {
     IntegerMultiplyFactory(pipeDepth, useSegmented)
   )
 
-  def sharedFPFMA(pipeDepth: Int) = Seq(
-    SharedScalarFPFMAFactory(pipeDepth)
+  def sharedFPFMA(pipeDepth: Int, noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    SharedScalarFPFMAFactory(pipeDepth, noFP64, noFP32)
   )
-  def fpFMA(pipeDepth: Int, elementwiseFP64: Boolean) = Seq(
-    SIMDFPFMAFactory(pipeDepth, elementwiseFP64)
+  def fpFMA(pipeDepth: Int, elementwiseFP64: Boolean, noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    SIMDFPFMAFactory(pipeDepth, elementwiseFP64, noFP64, noFP32)
   )
-  def fpMisc = Seq(
-    FPDivSqrtFactory,
-    FPCmpFactory,
-    FPConvFactory
+  def fpMisc(noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    FPDivSqrtFactory(noFP64, noFP32),
+    FPCmpFactory(noFP64, noFP32),
+    FPConvFactory(noFP64, noFP32)
   )
 
-  def allFPFUs(fmaPipeDepth: Int, useScalarFPFMA: Boolean, elementwiseFP64: Boolean) = (
-    (if (useScalarFPFMA) sharedFPFMA(fmaPipeDepth) else fpFMA(fmaPipeDepth, elementwiseFP64)) ++
-    fpMisc
+  def allFPFUs(fmaPipeDepth: Int, useScalarFPFMA: Boolean, elementwiseFP64: Boolean, noFP64: Boolean = false, noFP32: Boolean = false) = (
+    (if (useScalarFPFMA) sharedFPFMA(fmaPipeDepth, noFP64, noFP32) else fpFMA(fmaPipeDepth, elementwiseFP64, noFP64, noFP32)) ++
+    fpMisc(noFP64, noFP32)
   )
 }
 
@@ -183,7 +183,7 @@ object VectorIssueStructure {
           VXSequencerParams("fp_int", (
             integerFUs(params.useIterativeIMul) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)) ++
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64)
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32)
           ))
         )
       )
@@ -199,7 +199,7 @@ object VectorIssueStructure {
         seqs = Seq(
           VXSequencerParams("int", integerFUs(params.useIterativeIMul)),
           VXSequencerParams("fp",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64) ++
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
           )
         )
@@ -222,7 +222,7 @@ object VectorIssueStructure {
         depth = params.vxissqEntries,
         seqs = Seq(
           VXSequencerParams("fp",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64) ++
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
           )
         )
@@ -246,10 +246,10 @@ object VectorIssueStructure {
         depth = params.vxissqEntries,
         seqs = Seq(
           VXSequencerParams("fp0",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64) ++
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
           ),
-          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64))
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.noFP64, params.noFP32))
         )
       )
       Seq(int_path, fp_path)
@@ -271,7 +271,7 @@ object VectorIssueStructure {
         name = "fp",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64))
+          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32))
         )
       )
       Seq(int_path, fp_path)
@@ -293,7 +293,7 @@ object VectorIssueStructure {
         name = "fp",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64))
+          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.noFP64, params.noFP32))
         )
       )
       Seq(int_path, fp_path)
@@ -333,6 +333,24 @@ case class VectorParams(
   useScalarFPFMA: Boolean = true,       // Use shared scalar FPU all non-FMA FP instructions
   useIterativeIMul: Boolean = false,
   useElementwiseFP64: Boolean = false,
+  // Drop FP64 datapaths entirely from the vector unit.  Filters SEW=3
+  // (FP64) ops out of every FP factory's `insns` list so the decoder
+  // rejects them, AND gates module-level FP64 hardware (TandemFMAPipe
+  // FP64 lanes, FPDivSqrt FType.D unit, FPCmp eew=3 comparators,
+  // FPConvBlock D-format paths).  Targets V32f-only software stacks
+  // for FPGAs without the LUT budget for FP64.
+  noFP64: Boolean = false,
+  // Drop FP32 datapaths entirely from the vector unit.  Mirror of
+  // noFP64 but filtering SEW=2.  Vector FP32 ops are removed from
+  // every factory's `insns` list (so the decoder will reject them,
+  // raising illegal-instruction at the scalar pipeline), AND every
+  // FP32 hardfloat instantiation in TandemFMAPipe / FPDivSqrt /
+  // FPCmpPipe / FPConvBlock is gated to Nil.  When combined with
+  // noFP64=true, only FP16 (zvfh / Zvfh) datapaths remain.  This
+  // is a SPEC VIOLATION (RVV requires either zve32f or zve64f as
+  // the base FP extension; Zvfh layers on top), but produces a
+  // genuine FP16-only vector unit for minimal-area FPGA targets.
+  noFP32: Boolean = false,
   fmaPipeDepth: Int = 4,
   imaPipeDepth: Int = 4,
 

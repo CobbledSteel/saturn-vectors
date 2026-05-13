@@ -9,7 +9,8 @@ import freechips.rocketchip.tile._
 import saturn.common._
 import saturn.insns._
 
-case object FPCmpFactory extends FunctionalUnitFactory {
+case class FPCmpFactory(noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  def sews = (if (noFP64) Seq(1, 2) else Seq(1, 2, 3)).filter(s => !(noFP32 && s == 2))
   def insns = Seq(
     FMIN.VV, FMIN.VF, FMAX.VV, FMAX.VF,
     FSGNJ.VV, FSGNJ.VF, FSGNJN.VV, FSGNJN.VF, FSGNJX.VV, FSGNJX.VF,
@@ -17,12 +18,12 @@ case object FPCmpFactory extends FunctionalUnitFactory {
     MFLT.VV, MFLT.VF, MFLE.VV, MFLE.VF,
     MFGT.VF, MFGE.VF,
     FREDMIN.VV, FREDMAX.VV
-  ).map(_.restrictSEW(1,2,3)).flatten.map(_.pipelined(2))
-  def generate(implicit p: Parameters) = new FPCompPipe()(p)
+  ).map(_.restrictSEW(sews:_*)).flatten.map(_.pipelined(2))
+  def generate(implicit p: Parameters) = new FPCompPipe(noFP64, noFP32)(p)
 }
 
-class FPCompPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) with HasFPUParameters {
-  val supported_insns = FPCmpFactory.insns
+class FPCompPipe(noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) with HasFPUParameters {
+  val supported_insns = FPCmpFactory(noFP64, noFP32).insns
 
   io.stall := false.B
   io.set_vxsat := false.B
@@ -39,12 +40,22 @@ class FPCompPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) w
   val rvs1_data = io.pipe(0).bits.rvs1_data
 
   val fTypes = Seq(FType.H, FType.S, FType.D)
+  // Eews actually built; minmax_results/exceptions indices for the
+  // skipped eews are zero-initialised below so downstream selectors
+  // do not read uninitialised Wires.
+  val activeEews = (1 until 4).filterNot(e =>
+    (noFP64 && e == 3) || (noFP32 && e == 2)
+  )
   val minmax_results = Wire(Vec(3, UInt(dLen.W)))       // results for vfmin/vfmax
   val comp_results_eew = Seq.tabulate(4)({sew => WireInit(0.U((dLenB >> sew).W))})
   val comp_results = (0 until 4).map({sew => Mux(rvd_eew === sew.U, Fill(1 << sew, comp_results_eew(sew)), 0.U(dLenB.W))}).reduce(_|_)
   val exceptions = Wire(Vec(3, UInt(5.W)))
+  for (skipped <- (1 until 4).filterNot(activeEews.contains)) {
+    minmax_results(skipped - 1) := 0.U
+    exceptions(skipped - 1)     := 0.U
+  }
 
-  for (eew <- 1 until 4) {
+  for (eew <- activeEews) {
     val fType = fTypes(eew-1)
     val num_chunks = dLen / fType.ieeeWidth
     val compare_modules = Seq.fill(num_chunks)(Module(new hardfloat.CompareRecFN(fType.exp, fType.sig)))

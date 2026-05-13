@@ -9,7 +9,8 @@ import freechips.rocketchip.tile._
 import saturn.common._
 import saturn.insns._
 
-case class SharedScalarFPFMAFactory(depth: Int) extends FMAFactory {
+case class SharedScalarFPFMAFactory(depth: Int, noFP64: Boolean = false, noFP32: Boolean = false) extends FMAFactory {
+  override def sews = (if (noFP64) Seq(1, 2) else Seq(1, 2, 3)).filter(s => !(noFP32 && s == 2))
   def insns = base_insns.map(_.elementWise)
   def generate(implicit p: Parameters) = new SharedScalarElementwiseFPFMA(depth)
 }

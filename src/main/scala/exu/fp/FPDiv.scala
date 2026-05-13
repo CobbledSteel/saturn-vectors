@@ -227,7 +227,8 @@ class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
 
 }
 
-case object FPDivSqrtFactory extends FunctionalUnitFactory {
+case class FPDivSqrtFactory(noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  def sews = (if (noFP64) Seq(1, 2) else Seq(1, 2, 3)).filter(s => !(noFP32 && s == 2))
   def insns = Seq(
     FDIV.VV, FDIV.VF,
     FRDIV.VF,
@@ -235,16 +236,21 @@ case object FPDivSqrtFactory extends FunctionalUnitFactory {
     FRSQRT7_V,
     FREC7_V,
     FCLASS_V
-  ).map(_.restrictSEW(1,2,3)).flatten.map(_.elementWise.iterative)
+  ).map(_.restrictSEW(sews:_*)).flatten.map(_.elementWise.iterative)
 
-  def generate(implicit p: Parameters) = new FPDivSqrt()(p)
+  def generate(implicit p: Parameters) = new FPDivSqrt(noFP64, noFP32)(p)
 }
 
-class FPDivSqrt(implicit p: Parameters) extends IterativeFunctionalUnit()(p) with HasFPUParameters {
-  val supported_insns = FPDivSqrtFactory.insns
+class FPDivSqrt(noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends IterativeFunctionalUnit()(p) with HasFPUParameters {
+  val supported_insns = FPDivSqrtFactory(noFP64, noFP32).insns
   io.set_vxsat := false.B
 
-  val fTypes = Seq(FType.D, FType.S, FType.H)
+  // FType ordering matters for the eew→divsqrt unit matching below.
+  // Drop D when noFP64, drop S when noFP32 — the corresponding SEWs
+  // are filtered out of supported_insns so those ops never reach us.
+  val fTypes = Seq(FType.D, FType.S, FType.H).filter { t =>
+    !(noFP64 && t == FType.D) && !(noFP32 && t == FType.S)
+  }
 
   val divSqrts = fTypes.map { ft =>
     Module(new hardfloat.DivSqrtRecFN_small(ft.exp, ft.sig, 0))
@@ -305,8 +311,14 @@ class FPDivSqrt(implicit p: Parameters) extends IterativeFunctionalUnit()(p) wit
     divsqrt_valid := false.B
   }
 
-  // vfclass instruction
-  val gen_vfclass = Mux1H(Seq(FType.H, FType.S, FType.D).zipWithIndex.map { case (fType, i) =>
+  // vfclass instruction.  vfclassFTypes is indexed by (eew - 1), so we
+  // must preserve positional slots even when an eew is gated off — those
+  // slots produce 0 for safety.  SEW=3 dispatch can't reach us when
+  // noFP64; SEW=2 can't when noFP32.
+  val vfclassFTypes = Seq(FType.H, FType.S, FType.D).zipWithIndex.filter { case (t, i) =>
+    !(noFP64 && i == 2) && !(noFP32 && i == 1)
+  }
+  val gen_vfclass = Mux1H(vfclassFTypes.map { case (fType, i) =>
     (op.rvs2_eew === (i+1).U) -> Fill(64 / fType.ieeeWidth,
       0.U((fType.ieeeWidth-10).W) ## fType.classify(fType.recode(rvs2_bits(fType.ieeeWidth-1,0)))
     )

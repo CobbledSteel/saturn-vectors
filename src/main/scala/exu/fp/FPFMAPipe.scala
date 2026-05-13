@@ -10,7 +10,7 @@ import saturn.common._
 import saturn.insns._
 
 
-class TandemFMAPipe(depth: Int, buildFP64: Boolean)(implicit p: Parameters) extends FPUModule()(p) {
+class TandemFMAPipe(depth: Int, buildFP64: Boolean, buildFP32: Boolean = true)(implicit p: Parameters) extends FPUModule()(p) {
   require (depth >= 4)
   val io = IO(new Bundle {
     val valid = Input(Bool())
@@ -33,12 +33,15 @@ class TandemFMAPipe(depth: Int, buildFP64: Boolean)(implicit p: Parameters) exte
   val out_eew_pipe = Pipe(io.valid, io.out_eew, depth-1)
   val frm_pipe = Pipe(io.valid, io.frm, depth-1)
 
-  val da = io.a.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f))
-  val db = io.b.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f))
-  val dc = io.c.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f))
-  val sa = io.a.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f))
-  val sb = io.b.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f))
-  val sc = io.c.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f))
+  // Recoded operands.  D/S buses are kept as Seqs (length 1 or 2) for
+  // structural compatibility with the rest of the body, but become Nil
+  // when the precision is gated out so no e11_s53 / e8_s24 logic emits.
+  val da = if (buildFP64) io.a.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f)) else Nil
+  val db = if (buildFP64) io.b.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f)) else Nil
+  val dc = if (buildFP64) io.c.asTypeOf(Vec(1, UInt(64.W))).map(f => FType.D.recode(f)) else Nil
+  val sa = if (buildFP32) io.a.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f)) else Nil
+  val sb = if (buildFP32) io.b.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f)) else Nil
+  val sc = if (buildFP32) io.c.asTypeOf(Vec(2, UInt(32.W))).map(f => FType.S.recode(f)) else Nil
   val ha = io.a.asTypeOf(Vec(4, UInt(16.W))).map(f => FType.H.recode(f))
   val hb = io.b.asTypeOf(Vec(4, UInt(16.W))).map(f => FType.H.recode(f))
   val hc = io.c.asTypeOf(Vec(4, UInt(16.W))).map(f => FType.H.recode(f))
@@ -55,26 +58,38 @@ class TandemFMAPipe(depth: Int, buildFP64: Boolean)(implicit p: Parameters) exte
   val sfma_valid = io.valid && io.out_eew === 2.U
   val hfma_valid = io.valid && io.out_eew === 1.U
 
-  val swa = Seq(widen(sa(0), FType.S, FType.D, io.out_eew === 3.U && io.a_eew === 2.U))
-  val swb = Seq(widen(sb(0), FType.S, FType.D, io.out_eew === 3.U && io.b_eew === 2.U))
-  val swc = Seq(widen(sc(0), FType.S, FType.D, io.out_eew === 3.U && io.c_eew === 2.U))
-  val hwa = Seq(
+  // FP32→FP64 widen modules: only needed when an FP64 datapath exists
+  // and is fed from an FP32 source.  Gate on buildFP64 && buildFP32.
+  val swa = if (buildFP64 && buildFP32) Seq(widen(sa(0), FType.S, FType.D, io.out_eew === 3.U && io.a_eew === 2.U)) else Nil
+  val swb = if (buildFP64 && buildFP32) Seq(widen(sb(0), FType.S, FType.D, io.out_eew === 3.U && io.b_eew === 2.U)) else Nil
+  val swc = if (buildFP64 && buildFP32) Seq(widen(sc(0), FType.S, FType.D, io.out_eew === 3.U && io.c_eew === 2.U)) else Nil
+  // FP16→FP32 widen modules: only needed when an FP32 datapath exists.
+  val hwa = if (buildFP32) Seq(
     widen(ha(0), FType.H, FType.S, io.out_eew === 2.U && io.a_eew === 1.U),
-    widen(ha(2), FType.H, FType.S, io.out_eew === 2.U && io.a_eew === 1.U))
-  val hwb = Seq(
+    widen(ha(2), FType.H, FType.S, io.out_eew === 2.U && io.a_eew === 1.U)) else Nil
+  val hwb = if (buildFP32) Seq(
     widen(hb(0), FType.H, FType.S, io.out_eew === 2.U && io.b_eew === 1.U),
-    widen(hb(2), FType.H, FType.S, io.out_eew === 2.U && io.b_eew === 1.U))
-  val hwc = Seq(
+    widen(hb(2), FType.H, FType.S, io.out_eew === 2.U && io.b_eew === 1.U)) else Nil
+  val hwc = if (buildFP32) Seq(
     widen(hc(0), FType.H, FType.S, io.out_eew === 2.U && io.c_eew === 1.U),
-    widen(hc(2), FType.H, FType.S, io.out_eew === 2.U && io.c_eew === 1.U))
+    widen(hc(2), FType.H, FType.S, io.out_eew === 2.U && io.c_eew === 1.U)) else Nil
 
-  val da_in = da.zip(swa).map(t => Mux(io.out_eew =/= io.a_eew, t._2, t._1))
-  val db_in = db.zip(swb).map(t => Mux(io.out_eew =/= io.b_eew, t._2, t._1))
-  val dc_in = dc.zip(swc).map(t => Mux(io.out_eew =/= io.c_eew, t._2, t._1))
+  val da_in = if (buildFP64) {
+    if (buildFP32) da.zip(swa).map(t => Mux(io.out_eew =/= io.a_eew, t._2, t._1))
+    else da
+  } else Nil
+  val db_in = if (buildFP64) {
+    if (buildFP32) db.zip(swb).map(t => Mux(io.out_eew =/= io.b_eew, t._2, t._1))
+    else db
+  } else Nil
+  val dc_in = if (buildFP64) {
+    if (buildFP32) dc.zip(swc).map(t => Mux(io.out_eew =/= io.c_eew, t._2, t._1))
+    else dc
+  } else Nil
 
-  val sa_in = sa.zip(hwa).map(t => Mux(io.out_eew =/= io.a_eew, t._2, t._1))
-  val sb_in = sb.zip(hwb).map(t => Mux(io.out_eew =/= io.b_eew, t._2, t._1))
-  val sc_in = sc.zip(hwc).map(t => Mux(io.out_eew =/= io.c_eew, t._2, t._1))
+  val sa_in = if (buildFP32) sa.zip(hwa).map(t => Mux(io.out_eew =/= io.a_eew, t._2, t._1)) else Nil
+  val sb_in = if (buildFP32) sb.zip(hwb).map(t => Mux(io.out_eew =/= io.b_eew, t._2, t._1)) else Nil
+  val sc_in = if (buildFP32) sc.zip(hwc).map(t => Mux(io.out_eew =/= io.c_eew, t._2, t._1)) else Nil
 
   val ha_in = ha
   val hb_in = hb
@@ -86,8 +101,9 @@ class TandemFMAPipe(depth: Int, buildFP64: Boolean)(implicit p: Parameters) exte
   io.out := DontCare
   io.exc := DontCare
 
-  (buildFP64.option((dfma_valid, FType.D, da_in, db_in, dc_in)) ++ Seq(
-    (sfma_valid, FType.S, sa_in, sb_in, sc_in),
+  (buildFP64.option((dfma_valid, FType.D, da_in, db_in, dc_in)) ++
+   buildFP32.option((sfma_valid, FType.S, sa_in, sb_in, sc_in)) ++
+   Seq(
     (hfma_valid, FType.H, ha_in, hb_in, hc_in)
   )).foreach { case (fma_valid, ftype, a, b, c) => {
     val n = 64 / ftype.ieeeWidth
@@ -115,23 +131,33 @@ class TandemFMAPipe(depth: Int, buildFP64: Boolean)(implicit p: Parameters) exte
 
 trait FMAFactory extends FunctionalUnitFactory {
   def depth: Int
-  def base_insns = Seq(
+  // Widening ops (FW*) require an output 1 step wider than the input,
+  // so removing SEW=3 ALSO has to remove SEW=2 widening forms.  Keep
+  // the non-widening list separately so we can apply the correct sew
+  // mask to each.
+  def sews: Seq[Int] = Seq(1, 2, 3)
+  def widen_sews: Seq[Int] = sews.filter(s => sews.contains(s + 1))
+  def base_insns = (Seq(
     FADD.VV, FADD.VF, FSUB.VV, FSUB.VF, FRSUB.VF,
     FMUL.VV, FMUL.VF,
     FMACC.VV, FMACC.VF, FNMACC.VV, FNMACC.VF,
     FMSAC.VV, FMSAC.VF, FNMSAC.VV, FNMSAC.VF,
     FMADD.VV, FMADD.VF, FNMADD.VV, FNMADD.VF,
     FMSUB.VV, FMSUB.VF, FNMSUB.VV, FNMSUB.VF,
+    FREDOSUM.VV, FREDUSUM.VV
+  ).map(_.pipelined(depth)).map(_.restrictSEW(sews:_*)).flatten
+  ++ Seq(
     FWADD.VV, FWADD.VF, FWSUB.VV, FWSUB.VF,
     FWADDW.VV, FWADDW.VF, FWSUBW.VV, FWSUBW.VF,
     FWMUL.VV, FWMUL.VF,
     FWMACC.VV, FWMACC.VF, FWNMACC.VV, FWNMACC.VF,
     FWMSAC.VV, FWMSAC.VF, FWNMSAC.VV, FWNMSAC.VF,
-    FREDOSUM.VV, FREDUSUM.VV, FWREDOSUM.VV, FWREDUSUM.VV
-  ).map(_.pipelined(depth)).map(_.restrictSEW(1,2,3)).flatten
+    FWREDOSUM.VV, FWREDUSUM.VV
+  ).map(_.pipelined(depth)).map(_.restrictSEW(widen_sews:_*)).flatten)
 }
 
-case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false) extends FMAFactory {
+case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false, noFP64: Boolean = false, noFP32: Boolean = false) extends FMAFactory {
+  override def sews = (if (noFP64) Seq(1, 2) else Seq(1, 2, 3)).filter(s => !(noFP32 && s == 2))
   def insns = if (elementWiseFP64) {
     base_insns.map { insn =>
       if (insn.lookup(SEW).value == 3 || (insn.lookup(SEW).value == 2 && insn.lookup(Wide2VD).value == 1)) {
@@ -143,11 +169,11 @@ case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false) extend
   } else {
     base_insns
   }
-  def generate(implicit p: Parameters) = new FPFMAPipe(depth, elementWiseFP64)(p)
+  def generate(implicit p: Parameters) = new FPFMAPipe(depth, elementWiseFP64, noFP64, noFP32)(p)
 }
 
-class FPFMAPipe(depth: Int, elementwiseFP64: Boolean)(implicit p: Parameters) extends PipelinedFunctionalUnit(depth)(p) with HasFPUParameters {
-  val supported_insns = SIMDFPFMAFactory(depth, elementwiseFP64).insns
+class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(depth)(p) with HasFPUParameters {
+  val supported_insns = SIMDFPFMAFactory(depth, elementwiseFP64, noFP64, noFP32).insns
 
   io.stall := false.B
   io.set_vxsat := false.B
@@ -174,7 +200,13 @@ class FPFMAPipe(depth: Int, elementwiseFP64: Boolean)(implicit p: Parameters) ex
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(nTandemFMA, UInt(64.W)))
 
   val pipe_out = (0 until nTandemFMA).map { i =>
-    val fma_pipe = Module(new TandemFMAPipe(depth, i == 0 || !elementwiseFP64))
+    // noFP64=true: never build FP64 lanes (drops the e11_s53
+    // MulAddRecFNPipe inside TandemFMAPipe entirely).  Otherwise
+    // preserve the original "lane 0 always; others only if not
+    // elementwise" gating.
+    // noFP32=true: also never build FP32 lanes (drops e8_s24
+    // MulAddRecFNPipe).  FP16 lane is always built.
+    val fma_pipe = Module(new TandemFMAPipe(depth, !noFP64 && (i == 0 || !elementwiseFP64), !noFP32))
     val widening_vs1_bits = Mux(vd_eew === 3.U,
       0.U(32.W) ## extractElem(io.pipe(0).bits.rvs1_data, 2.U, eidx + i.U)(31,0),
       Cat(
