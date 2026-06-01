@@ -74,6 +74,49 @@ object VectorParams {
     useOpu = true
   )
 
+  // intOnlyParams: strip all FP functional units from Saturn.  Saves the
+  // FPFMAPipe / FPConv / FPDiv / FPCmp instantiations.  Compatible with any
+  // issStructure (the FP slot in each path is removed entirely).  Use
+  // alongside chipyard's WithRocketNoFPU to also strip the Rocket scalar FPU.
+  def intOnlyParams = refParams.copy(
+    noFP = true,
+    useScalarFPFMA = false,
+    useSegmentedFPFMA = false,
+    useMxFPFMA = false,
+    useMxConversion = false,
+  )
+
+  // robotMpcParams: FP16-only Saturn (drops FP32 + FP64 hardware).  Targets
+  // robotics MPC workloads that run in FP16.  Switches to TandemFMAPipe
+  // (useSegmentedFPFMA=false) because the gating for FP-stripping is
+  // implemented in TandemFMAPipe in this branch; the SegmentedFMAPipe
+  // FP-stripping is more invasive and deferred.  Also drops useMxFPFMA
+  // (mx FP8 / BF16 path) to keep the FMA tree simple.
+  def robotMpcParams = refParams.copy(
+    noFP64 = true,
+    noFP32 = true,
+    useSegmentedFPFMA = false,
+    useMxFPFMA = false,
+    useMxConversion = false,
+  )
+
+  // noFP64Params: drop FP64 hardware only (keep FP32 + FP16).  Used as the
+  // first step of the FP-stripping waterfall (vanilla -> noFP64 -> fp16Only
+  // -> fp16Only+noPermute).
+  def noFP64Params = refParams.copy(
+    noFP64 = true,
+    useSegmentedFPFMA = false,
+    useMxFPFMA = false,
+    useMxConversion = false,
+  )
+
+  // robotMpcNoPermuteParams: FP16-only + drop the permute lane.  Targets
+  // robotics MPC workloads that don't use V permute instructions; takes the
+  // permute-shuffle network out for additional LUT savings.
+  def robotMpcNoPermuteParams = robotMpcParams.copy(
+    noPermute = true,
+  )
+
   // multiFMAParams:
   // Provides a second sequencer and set of functional units for FMA operations
   def multiFMAParams = genParams.copy(
@@ -164,30 +207,33 @@ object VXFunctionalUnitGroups {
     MaskUnitFactory(2),
     BitmanipPipeFactory
   )
-  def integerFUs(idivDoesImul: Boolean = false) = integerALUs ++ Seq(
+  def integerFUs(idivDoesImul: Boolean = false, noPermute: Boolean = false) = integerALUs ++ Seq(
     IntegerDivideFactory(idivDoesImul),
-    PermuteUnitFactory,
-  )
+  ) ++ (if (noPermute) Nil else Seq(PermuteUnitFactory))
   def integerMAC(pipeDepth: Int, useSegmented: Boolean) = Seq(
     IntegerMultiplyFactory(pipeDepth, useSegmented)
   )
 
-  def sharedFPFMA(pipeDepth: Int) = Seq(
-    SharedScalarFPFMAFactory(pipeDepth)
+  def sharedFPFMA(pipeDepth: Int, noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    SharedScalarFPFMAFactory(pipeDepth, noFP64, noFP32)
   )
-  def fpFMA(pipeDepth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, useMxFPFMA: Boolean) = Seq(
-    SIMDFPFMAFactory(pipeDepth, elementwiseFP64, segmentedFPFMA, useMxFPFMA)
+  def fpFMA(pipeDepth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, useMxFPFMA: Boolean,
+            noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    SIMDFPFMAFactory(pipeDepth, elementwiseFP64, segmentedFPFMA, useMxFPFMA, noFP64, noFP32)
   )
-  def fpMisc(useMxConversion: Boolean) = Seq(
-    FPDivSqrtFactory,
-    FPCmpFactory,
-    FPConvFactory(useMxConversion)
+  def fpMisc(useMxConversion: Boolean, noFP64: Boolean = false, noFP32: Boolean = false) = Seq(
+    FPDivSqrtFactory(noFP64, noFP32),
+    FPCmpFactory(noFP64, noFP32),
+    FPConvFactory(useMxConversion, noFP64, noFP32)
   )
 
-  def allFPFUs(fmaPipeDepth: Int, useScalarFPFMA: Boolean, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, useMxFPFMA: Boolean, useMxConversion: Boolean) = {
+  def allFPFUs(fmaPipeDepth: Int, useScalarFPFMA: Boolean, elementwiseFP64: Boolean,
+               segmentedFPFMA: Boolean, useMxFPFMA: Boolean, useMxConversion: Boolean,
+               noFP64: Boolean = false, noFP32: Boolean = false) = {
     require(!(useScalarFPFMA && useMxFPFMA))
-    (if (useScalarFPFMA) sharedFPFMA(fmaPipeDepth) else fpFMA(fmaPipeDepth, elementwiseFP64, segmentedFPFMA, useMxFPFMA)) ++
-    fpMisc(useMxConversion)
+    (if (useScalarFPFMA) sharedFPFMA(fmaPipeDepth, noFP64, noFP32)
+     else fpFMA(fmaPipeDepth, elementwiseFP64, segmentedFPFMA, useMxFPFMA, noFP64, noFP32)) ++
+    fpMisc(useMxConversion, noFP64, noFP32)
   }
 }
 
@@ -198,6 +244,15 @@ sealed trait VectorIssueStructure {
 object VectorIssueStructure {
   import VXFunctionalUnitGroups._
 
+  // Helper: returns allFPFUs(...) unless params.noFP, in which case Nil.
+  // noFP64/noFP32 plumbing happens inside allFPFUs (Phase B work).
+  private def maybeFPFUs(params: VectorParams) =
+    if (params.noFP) Nil
+    else allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion, params.noFP64, params.noFP32)
+  private def maybeFPFMA(params: VectorParams) =
+    if (params.noFP) Nil
+    else fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.noFP64, params.noFP32)
+
   case object Unified extends VectorIssueStructure {
     def generate(params: VectorParams) = {
       val fp_int_path = VXIssuePathParams(
@@ -205,9 +260,9 @@ object VectorIssueStructure {
         depth = params.vxissqEntries,
         seqs = Seq(
           VXSequencerParams("fp_int", (
-            integerFUs(params.useIterativeIMul) ++
+            integerFUs(params.useIterativeIMul, params.noPermute) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)) ++
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)
+            maybeFPFUs(params)
           ))
         )
       )
@@ -217,15 +272,16 @@ object VectorIssueStructure {
 
   case object Shared extends VectorIssueStructure {
     def generate(params: VectorParams) = {
+      // When noFP, the "fp" sequencer collapses into an int+intMAC sequencer
+      // to keep the second issue port active for integer MACs.
+      val fp_seq_fus = maybeFPFUs(params) ++
+        (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
       val fp_int_path = VXIssuePathParams(
         name = "fp_int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul)),
-          VXSequencerParams("fp",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
-          )
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul, params.noPermute)),
+          VXSequencerParams("fp", fp_seq_fus)
         )
       )
       Seq(fp_int_path)
@@ -238,7 +294,7 @@ object VectorIssueStructure {
         name = "int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul))
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul, params.noPermute))
         )
       )
       val fp_path = VXIssuePathParams(
@@ -246,11 +302,12 @@ object VectorIssueStructure {
         depth = params.vxissqEntries,
         seqs = Seq(
           VXSequencerParams("fp",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion) ++
+            maybeFPFUs(params) ++
             (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
           )
         )
       )
+      // When noFP, the fp_path still carries integerMAC -- keep it.
       Seq(int_path, fp_path)
     }
   }
@@ -262,19 +319,18 @@ object VectorIssueStructure {
         name = "int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul))
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul, params.noPermute))
         )
       )
+      val fp0_fus = maybeFPFUs(params) ++
+        (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
+      val fp1_fus = maybeFPFMA(params)
+      val fp_seqs = Seq(VXSequencerParams("fp0", fp0_fus)) ++
+        (if (fp1_fus.isEmpty) Nil else Seq(VXSequencerParams("fp1", fp1_fus)))
       val fp_path = VXIssuePathParams(
         name = "fp",
         depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("fp0",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
-          ),
-          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA))
-        )
+        seqs = fp_seqs
       )
       Seq(int_path, fp_path)
     }
@@ -287,7 +343,7 @@ object VectorIssueStructure {
         name = "int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int0", integerFUs(false, params.noPermute) ++ integerMAC(params.imaPipeDepth, true)),
           VXSequencerParams("int1", integerALUs)
         )
       )
@@ -295,10 +351,11 @@ object VectorIssueStructure {
         name = "fp",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion))
+          VXSequencerParams("fp", maybeFPFUs(params))
         )
       )
-      Seq(int_path, fp_path)
+      // Drop the empty fp_path when noFP.
+      if (params.noFP) Seq(int_path) else Seq(int_path, fp_path)
     }
   }
 
@@ -309,7 +366,7 @@ object VectorIssueStructure {
         name = "int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int0", integerFUs(false, params.noPermute) ++ integerMAC(params.imaPipeDepth, true)),
           VXSequencerParams("int1", integerALUs ++ integerMAC(params.imaPipeDepth, true))
         )
       )
@@ -317,10 +374,10 @@ object VectorIssueStructure {
         name = "fp",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion))
+          VXSequencerParams("fp", maybeFPFUs(params))
         )
       )
-      Seq(int_path, fp_path)
+      if (params.noFP) Seq(int_path) else Seq(int_path, fp_path)
     }
   }
 }
@@ -387,6 +444,25 @@ case class VectorParams(
 
   // Add OPU to design
   useOpu : Boolean = false,
+
+  // FP-stripping knobs (2026-05-16, ported from feature/fp-precision-stripping).
+  // When set, the corresponding hardfloat modules / instruction sets are
+  // dropped from the generated Saturn.
+  //   noFP      — strip ALL FP units (skip allFPFUs in every issue structure).
+  //   noFP64    — drop FP64 (SEW=3) hardware: TandemFMAPipe's da/db/dc paths
+  //               + their hardfloat MulAddRecFNPipe lanes; FPConv/FPDiv/FPCmp
+  //               FType.D filtered out.  Requires the FP gating to be in place
+  //               in the FP modules.
+  //   noFP32    — drop FP32 (SEW=2) hardware analogously.
+  noFP   : Boolean = false,
+  noFP64 : Boolean = false,
+  noFP32 : Boolean = false,
+
+  // noPermute - drop the PermuteUnitFactory from every integer sequencer.
+  // Saves the permute lane (vrgather / vcompress / vslideup / vslidedown
+  // shuffle network) area.  Workloads that don't use V permute insns can
+  // take this; functionally any v*slide/v*gather insn will trap-illegal.
+  noPermute : Boolean = false,
 ) {
   def opuInsns = Seq(
     saturn.insns.OPMACC.VV,

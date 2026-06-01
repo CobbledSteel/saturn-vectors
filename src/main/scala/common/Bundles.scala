@@ -80,7 +80,10 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   def writes_xrf = !vmu && ((funct3 === OPMVV && opmf6 === OPMFunct6.wrxunary0) || (funct3 === OPFVV && opff6 === OPFFunct6.wrfunary0))
   def writes_frf = !vmu && (funct3 === OPFVV)
   def sew = vconfig.vtype.vsew
-  def altfmt = vconfig.vtype.altfmt
+  // VType.altfmt isn't in our older rocket-chip checkout (newer MX-extension
+  // field). For non-MX OPU builds (useMxOPU=false) altfmt is unused at
+  // runtime — hardcode false. Restore once rocket-chip is bumped.
+  def altfmt = false.B
 
   def isOpi = funct3.isOneOf(OPIVV, OPIVI, OPIVX)
   def isOpm = funct3.isOneOf(OPMVV, OPMVX)
