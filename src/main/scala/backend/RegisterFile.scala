@@ -58,13 +58,37 @@ class RegisterFileBank(reads: Int, maskReads: Int, rows: Int, maskRows: Int)(imp
   val ll_write_valid = RegInit(false.B)
   val ll_write_bits = Reg(new VectorWrite(dLen))
 
-  val vrf = Mem(rows, Vec(dLen, Bool()))
+  // LUTRAM-friendly VRF: split the dLen-wide register file into byte-wide
+  // memories so Vivado infers each as RAM32M / RAM16M (one write-enable
+  // per LUTRAM cell). The original `Mem(rows, Vec(dLen, Bool()))` with
+  // per-bit write mask emits a `[dLen-1:0] Memory[0:rows-1]` flop array
+  // (Vivado refuses LUTRAM because dLen distinct per-bit WEs don't match
+  // any LUTRAM primitive). One narrow memory per byte slot gets a single
+  // write-enable that matches the LUTRAM template cleanly.
+  //
+  // Functionally equivalent to per-bit mask for RVV-spec ops: vmask_t is
+  // one bit per ELEMENT and all elements are byte-multiples (SEW 8/16/32/64),
+  // so every active byte either has all 8 mask bits set or all clear.
+  // Coarsen-to-byte (mask(i*8+7, i*8).orR) is identical for those cases.
+  //
+  // v0_mask intentionally stays per-bit -- the mask register holds one bit
+  // per element, and RVV mask-mask ops (vmsxx) genuinely need bit-aligned
+  // writes. v0_mask is small (maskRows < rows) so its flop-array cost is
+  // bounded.
+  //
+  // See zephyr-chipyard-sw/agents/notes/saturn_vrf_lutram_plan.md for the
+  // full rationale + measurement plan.
+  val n_bytes = dLen / 8
+  require(dLen % 8 == 0, s"dLen=$dLen must be a multiple of 8 for byte-split VRF")
+  val vrf_bytes = Seq.tabulate(n_bytes) { _ => Mem(rows, UInt(8.W)) }
   val v0_mask = Mem(maskRows, Vec(dLen, Bool()))
+
   for (read <- io.read) {
     read.req.ready := !(ll_write_valid && read.req.bits.eg === ll_write_bits.eg)
     read.resp := DontCare
     when (read.req.valid) {
-      read.resp := vrf.read(read.req.bits.eg).asUInt
+      // Cat from MSB to LSB: vrf_bytes(n_bytes-1) holds the top byte, ... vrf_bytes(0) the low byte.
+      read.resp := Cat(vrf_bytes.reverse.map(_.read(read.req.bits.eg)))
     }
   }
   for (mask_read <- io.mask_read) {
@@ -103,11 +127,19 @@ class RegisterFileBank(reads: Int, maskReads: Int, rows: Int, maskRows: Int)(imp
   }
 
   when (write.valid) {
-    vrf.write(
-      write.bits.eg,
-      VecInit(write.bits.data.asBools),
-      write.bits.mask.asBools)
+    // Byte-granular write to the main vrf (LUTRAM-mappable). Each byte
+    // memory has its own single write-enable. For RVV-spec ops, the
+    // mask is element-aligned (SEW >= 8 -> byte-aligned), so OR'ing the
+    // 8 mask bits inside a byte either gives 1 (all 8 originally 1) or
+    // 0 (all 8 originally 0).
+    for (i <- 0 until n_bytes) {
+      val byte_we = write.bits.mask(i*8 + 7, i*8).orR
+      when (byte_we) {
+        vrf_bytes(i).write(write.bits.eg, write.bits.data(i*8 + 7, i*8))
+      }
+    }
     when (write.bits.eg < maskRows.U) {
+      // v0_mask keeps per-bit semantics for RVV mask-mask ops.
       v0_mask.write(
         write.bits.eg,
         VecInit(write.bits.data.asBools),

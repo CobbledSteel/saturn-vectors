@@ -201,7 +201,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   if (vParams.useMxOPU) {
     for (i <- 0 until yDim) {
       io.iss.bits.fp8.get(i) := io.iss.fire && macc_fp8
-      io.iss.bits.altfmt.get(i) := inst.vconfig.vtype.altfmt
+      io.iss.bits.altfmt.get(i) := false.B  // altfmt missing in older rocket-chip; non-MX OPU unaffected
     }
   }
   io.iss.bits.mvin_bcast.foreach(_ := io.iss.fire && mvin_bcast && !mvin_col)

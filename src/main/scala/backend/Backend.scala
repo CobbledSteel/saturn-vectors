@@ -541,8 +541,16 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   flat_vxs.foreach(_.io.vgu.gather_eidx.bits := DontCare)
 
   val perm_vxs = flat_vxs.filter(_.usesPerm)
-  require(perm_vxs.size == 1)
-  vgu.io.vxs <> perm_vxs.head.io.vgu
+  require(perm_vxs.size <= 1)
+  if (perm_vxs.nonEmpty) {
+    vgu.io.vxs <> perm_vxs.head.io.vgu
+  } else {
+    // noPermute: no sequencer carries the PermuteUnit -> tie the GatherUnit's
+    // sequencer-facing inputs so the module is unused and synth can DCE it.
+    vgu.io.vxs.slide_req.valid := false.B
+    vgu.io.vxs.slide_req.bits  := DontCare
+    vgu.io.vxs.gather_eidx.ready := false.B
+  }
 
   // =================================
   // Connect ReductionSeq to sequencer
