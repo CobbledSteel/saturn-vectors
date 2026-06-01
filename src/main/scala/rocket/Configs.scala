@@ -27,8 +27,13 @@ class WithRocketVectorUnit(
               case VectorParamsKey => params.copy(dLen=dLen, mLen=mLen.getOrElse(dLen))
             })),
             vLen = vLen,
-            vfLen = 64,
-            vfh = true,
+            // When Saturn drops all FP (intOnlyParams), disable scalar-FP
+            // vector lanes too — vfLen=0, vfh=false.  This lets the Rocket
+            // tile pair with `WithoutFPU`; otherwise rocket-chip Core.scala
+            // require(!vfh || minFLen<=16) fails because RocketCore's
+            // default minFLen with fpu=None is 32.
+            vfLen = if (params.noFP) 0 else 64,
+            vfh   = !params.noFP,
             eLen = 64,
             vMemDataBits = if (useL1DCache) dLen else 0,
             decoder = ((p: Parameters) => {
