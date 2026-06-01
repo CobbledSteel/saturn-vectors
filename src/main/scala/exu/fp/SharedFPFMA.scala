@@ -9,8 +9,15 @@ import freechips.rocketchip.tile._
 import saturn.common._
 import saturn.insns._
 
-case class SharedScalarFPFMAFactory(depth: Int) extends FMAFactory {
-  def insns = base_insns.map(_.elementWise)
+case class SharedScalarFPFMAFactory(depth: Int, noFP64: Boolean = false, noFP32: Boolean = false) extends FMAFactory {
+  // Filter SEW=3 (D) / SEW=2 (S) out of base_insns when stripped.
+  private def filtered = base_insns.filter { insn =>
+    val sew = insn.lookup(SEW).value
+    val w = insn.lookup(Wide2VD).value == 1
+    val out_sew = if (w) sew + 1 else sew
+    !((noFP64 && (sew == 3 || out_sew == 3)) || (noFP32 && (sew == 2 || out_sew == 2)))
+  }
+  def insns = filtered.map(_.elementWise)
   def generate(implicit p: Parameters) = new SharedScalarElementwiseFPFMA(depth)
 }
 

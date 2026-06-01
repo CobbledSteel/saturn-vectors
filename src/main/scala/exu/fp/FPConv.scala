@@ -10,11 +10,25 @@ import saturn.common._
 import saturn.insns._
 import hardfloat._
 
-case class FPConvFactory(mxConversion: Boolean) extends FunctionalUnitFactory {
+case class FPConvFactory(mxConversion: Boolean, noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  // SEW sets per conversion kind:
+  //   SGL (single-width, X<->X): {H=1, S=2, D=3} -- drop S/D if stripped.
+  //   NRW (narrowing, output one SEW lower; in_sew = sew+1):
+  //        {0=byte from H, 1=H from S, 2=S from D} -- skip i=2 when noFP64
+  //        (D source); skip i=1 when noFP32 (S source).
+  //   WID (widening, input one SEW lower; out_sew = sew+1):
+  //        {0=byte to H, 1=H to S, 2=S to D} -- skip i=2 when noFP64
+  //        (D output); skip i=1 when noFP32 (S output).
+  private def sglSews = Seq(1) ++ (if (noFP32) Nil else Seq(2)) ++ (if (noFP64) Nil else Seq(3))
+  private def nrwSews = {
+    val base = if (mxConversion) Seq(0, 1, 2) else Seq(1, 2)
+    base.filter(i => !(i == 2 && noFP64) && !(i == 1 && noFP32))
+  }
+  private def widSews = Seq(0, 1, 2).filter(i => !(i == 2 && noFP64) && !(i == 1 && noFP32))
   def insns = Seq(
-    FCVT_SGL.restrictSEW(1,2,3),
-    if (mxConversion) FCVT_NRW.restrictSEW(0,1,2) else FCVT_NRW.restrictSEW(1,2),
-    FCVT_WID.restrictSEW(0,1,2)
+    FCVT_SGL.restrictSEW(sglSews:_*),
+    FCVT_NRW.restrictSEW(nrwSews:_*),
+    FCVT_WID.restrictSEW(widSews:_*)
   ).flatten.map(_.pipelined(3))
   def generate(implicit p: Parameters) = new FPConvPipe(mxConversion)(p)
 }
@@ -316,7 +330,7 @@ class FPConvBlock(mxConversion: Boolean)(implicit p: Parameters) extends CoreMod
 }
 
 class FPConvPipe(mxConversion: Boolean)(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) with HasFPUParameters {
-  val supported_insns = FPConvFactory(mxConversion).insns
+  val supported_insns = FPConvFactory(mxConversion, false, false).insns
 
   io.set_vxsat := false.B
   io.stall := false.B

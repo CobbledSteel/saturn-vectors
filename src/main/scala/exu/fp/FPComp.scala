@@ -9,7 +9,8 @@ import freechips.rocketchip.tile._
 import saturn.common._
 import saturn.insns._
 
-case object FPCmpFactory extends FunctionalUnitFactory {
+case class FPCmpFactory(noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  private def sewSet = Seq(1) ++ (if (noFP32) Nil else Seq(2)) ++ (if (noFP64) Nil else Seq(3))
   def insns = Seq(
     FMIN.VV, FMIN.VF, FMAX.VV, FMAX.VF,
     FSGNJ.VV, FSGNJ.VF, FSGNJN.VV, FSGNJN.VF, FSGNJX.VV, FSGNJX.VF,
@@ -17,12 +18,12 @@ case object FPCmpFactory extends FunctionalUnitFactory {
     MFLT.VV, MFLT.VF, MFLE.VV, MFLE.VF,
     MFGT.VF, MFGE.VF,
     FREDMIN.VV, FREDMAX.VV
-  ).map(_.restrictSEW(1,2,3)).flatten.map(_.pipelined(2))
+  ).map(_.restrictSEW(sewSet:_*)).flatten.map(_.pipelined(2))
   def generate(implicit p: Parameters) = new FPCompPipe()(p)
 }
 
 class FPCompPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) with HasFPUParameters {
-  val supported_insns = FPCmpFactory.insns
+  val supported_insns = FPCmpFactory().insns
 
   io.stall := false.B
   io.set_vxsat := false.B

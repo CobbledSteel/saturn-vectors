@@ -227,7 +227,9 @@ class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
 
 }
 
-case object FPDivSqrtFactory extends FunctionalUnitFactory {
+case class FPDivSqrtFactory(noFP64: Boolean = false, noFP32: Boolean = false) extends FunctionalUnitFactory {
+  // SEW filter: keep SEW=1 (H) always, SEW=2 (S) unless noFP32, SEW=3 (D) unless noFP64.
+  private def sewSet = Seq(1) ++ (if (noFP32) Nil else Seq(2)) ++ (if (noFP64) Nil else Seq(3))
   def insns = Seq(
     FDIV.VV, FDIV.VF,
     FRDIV.VF,
@@ -235,16 +237,24 @@ case object FPDivSqrtFactory extends FunctionalUnitFactory {
     FRSQRT7_V,
     FREC7_V,
     FCLASS_V
-  ).map(_.restrictSEW(1,2,3)).flatten.map(_.elementWise.iterative)
+  ).map(_.restrictSEW(sewSet:_*)).flatten.map(_.elementWise.iterative)
 
-  def generate(implicit p: Parameters) = new FPDivSqrt()(p)
+  def generate(implicit p: Parameters) = new FPDivSqrt(noFP64, noFP32)(p)
 }
 
-class FPDivSqrt(implicit p: Parameters) extends IterativeFunctionalUnit()(p) with HasFPUParameters {
-  val supported_insns = FPDivSqrtFactory.insns
+class FPDivSqrt(noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends IterativeFunctionalUnit()(p) with HasFPUParameters {
+  val supported_insns = FPDivSqrtFactory(noFP64, noFP32).insns
   io.set_vxsat := false.B
 
-  val fTypes = Seq(FType.D, FType.S, FType.H)
+  // Filter the FType set to skip building the DivSqrt hardfloat module for
+  // the precisions we're stripping. fTypes is in the order (D, S, H); the
+  // gen_vfclass / div Mux logic below indexes by position, so for stripped
+  // entries we provide a zero-output stub keyed on a never-active selector.
+  val fTypes = Seq(
+    if (!noFP64) Some(FType.D) else None,
+    if (!noFP32) Some(FType.S) else None,
+    Some(FType.H)
+  ).flatten
 
   val divSqrts = fTypes.map { ft =>
     Module(new hardfloat.DivSqrtRecFN_small(ft.exp, ft.sig, 0))

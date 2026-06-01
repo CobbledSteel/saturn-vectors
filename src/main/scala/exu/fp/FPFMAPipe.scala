@@ -33,7 +33,7 @@ abstract class FMAPipe()(implicit p: Parameters) extends FPUModule()(p) {
   val io = IO(new FMAPipeIO)
 }
 
-class TandemFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean)(implicit p: Parameters) extends FMAPipe()(p) {
+class TandemFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, buildFP32: Boolean = true)(implicit p: Parameters) extends FMAPipe()(p) {
   require (depth >= 4)
   require (!mxFPFMA) // Not supported for non-segmented FPFMA
 
@@ -93,8 +93,8 @@ class TandemFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean)(implicit p
   io.out := DontCare
   io.exc := DontCare
 
-  (buildFP64.option((dfma_valid, FType.D, da_in, db_in, dc_in)) ++ Seq(
-    (sfma_valid, FType.S, sa_in, sb_in, sc_in),
+  (buildFP64.option((dfma_valid, FType.D, da_in, db_in, dc_in)) ++
+   buildFP32.option((sfma_valid, FType.S, sa_in, sb_in, sc_in)) ++ Seq(
     (hfma_valid, FType.H, ha_in, hb_in, hc_in)
   )).foreach { case (fma_valid, ftype, a, b, c) => {
     val n = 64 / ftype.ieeeWidth
@@ -402,9 +402,20 @@ trait FMAFactory extends FunctionalUnitFactory {
   ).map(_.pipelined(depth)).map(_.restrictSEW(0,1,2,3)).flatten
 }
 
-case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false, segmentedFPFMA: Boolean = false, mxFPFMA: Boolean) extends FMAFactory {
+case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false, segmentedFPFMA: Boolean = false, mxFPFMA: Boolean,
+                            noFP64: Boolean = false, noFP32: Boolean = false) extends FMAFactory {
+  // Filter SEW=3 / SEW=2 from base_insns when FP64 / FP32 is stripped.
+  // SEW values: 0 = byte / 1 = H / 2 = S / 3 = D. Widening ops use Wide2VD
+  // to indicate they widen by one SEW step.
+  def filtered_base_insns = base_insns.filter { insn =>
+    val sew = insn.lookup(SEW).value
+    val w   = insn.lookup(Wide2VD).value == 1
+    val out_sew = if (w) sew + 1 else sew
+    !((noFP64 && (sew == 3 || out_sew == 3)) ||
+      (noFP32 && (sew == 2 || out_sew == 2)))
+  }
   def insns = if (elementWiseFP64) {
-    base_insns.map { insn =>
+    filtered_base_insns.map { insn =>
       if (insn.lookup(SEW).value == 3 || (insn.lookup(SEW).value == 2 && insn.lookup(Wide2VD).value == 1)) {
         insn.elementWise
       } else {
@@ -412,13 +423,14 @@ case class SIMDFPFMAFactory(depth: Int, elementWiseFP64: Boolean = false, segmen
       }
     }
   } else {
-    base_insns
+    filtered_base_insns
   }
-  def generate(implicit p: Parameters) = new FPFMAPipe(depth, elementWiseFP64, segmentedFPFMA, mxFPFMA)(p)
+  def generate(implicit p: Parameters) = new FPFMAPipe(depth, elementWiseFP64, segmentedFPFMA, mxFPFMA, noFP64, noFP32)(p)
 }
 
-class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, mxFPFMA: Boolean)(implicit p: Parameters) extends PipelinedFunctionalUnit(depth)(p) with HasFPUParameters {
-  val supported_insns = SIMDFPFMAFactory(depth, elementwiseFP64, segmentedFPFMA, mxFPFMA).insns
+class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, mxFPFMA: Boolean,
+                noFP64: Boolean = false, noFP32: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(depth)(p) with HasFPUParameters {
+  val supported_insns = SIMDFPFMAFactory(depth, elementwiseFP64, segmentedFPFMA, mxFPFMA, noFP64, noFP32).insns
 
   io.stall := false.B
   io.set_vxsat := false.B
@@ -446,7 +458,10 @@ class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, m
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(nTandemFMA, UInt(64.W)))
 
   val pipe_out = (0 until nTandemFMA).map { i =>
-    val fma_pipe = if (segmentedFPFMA) Module(new SegmentedFMAPipe(depth, i == 0 || !elementwiseFP64, mxFPFMA)) else Module(new TandemFMAPipe(depth, i == 0 || !elementwiseFP64, mxFPFMA))
+    val fma_pipe = if (segmentedFPFMA)
+      Module(new SegmentedFMAPipe(depth, (i == 0 || !elementwiseFP64) && !noFP64, mxFPFMA))
+    else
+      Module(new TandemFMAPipe(depth, (i == 0 || !elementwiseFP64) && !noFP64, mxFPFMA, !noFP32))
     val widening_vs1_bits = Mux(vd_eew === 3.U,
       0.U(32.W) ## extractElem(io.pipe(0).bits.rvs1_data, 2.U, eidx + i.U)(31,0),
       Mux(vd_eew === 2.U,
