@@ -57,6 +57,7 @@ class SaturnRocketUnit(implicit p: Parameters) extends RocketVectorUnit()(p) wit
     vmu.io.scalar_check <> vfu.io.scalar_check
 
     io.core.backend_busy   := vu.io.busy || tl_if.module.io.mem_busy || hella_if.io.mem_busy || vmu.io.busy
+    io.core.vec_mem_busy   := tl_if.module.io.mem_busy || hella_if.io.mem_busy || vmu.io.busy // V-race #2 backend-gate
     io.core.set_vxsat      := vu.io.set_vxsat
     io.core.set_fflags     := vu.io.set_fflags
 

@@ -88,6 +88,7 @@ class SaturnRocketFrontend(edge: TLEdge)(implicit p: Parameters) extends CoreMod
   io.scalar_check.store := isWrite(io.tlb.s1_resp.cmd)
 
   io.core.backend_busy := false.B // set externally
+  io.core.vec_mem_busy := false.B // set externally
   io.core.set_vxsat := false.B // set externally
   io.core.set_fflags := DontCare // set externally
   io.core.resp := DontCare
